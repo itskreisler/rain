@@ -216,6 +216,10 @@ func runBuildOrCheck(androidJar string, release, allowDebugSigning, checkOnly, f
 	for _, mod := range modules {
 		ui.Info("=== Compilando módulo: %s ===", mod.Name)
 		bc := resolveModuleBuildConfig(cfg, mod.Path)
+		variant := cfg.Variants.Debug
+		if release {
+			variant = cfg.Variants.Release
+		}
 		bcfg := build.Config{
 			ProjectDir:           projectDir,
 			AppDir:               mod.Path,
@@ -233,6 +237,11 @@ func runBuildOrCheck(androidJar string, release, allowDebugSigning, checkOnly, f
 			JVMTarget:            bc.JavaTarget,
 			Flavor:               cfg.Build.Flavor,
 			NativeLibsDir:        cfg.Build.NativeLibsDir,
+			ExcludeSources:       cfg.Build.ExcludeSources,
+			Sources:              cfg.Sources,
+			Resources:            cfg.Resources,
+			ApplicationIDSuffix:  variant.ApplicationIDSuffix,
+			ResValues:            variant.ResValues,
 			ExcludeAssets:        cfg.Build.ExcludeAssets,
 			Assets:               cfg.Assets,
 			Native:               cfg.Native,

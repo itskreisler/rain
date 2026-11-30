@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -55,6 +56,17 @@ type Config struct {
 	Flavor string
 	// NativeLibsDir aporta .so adicionales en formato <abi>/*.so.
 	NativeLibsDir string
+	// ExcludeSources son globs relativos a la raíz del proyecto: los ficheros
+	// que encajan no se compilan (tests, herramientas de host...).
+	ExcludeSources []string
+	// Sources y Resources son los sourceSets y las tareas Copy importadas de
+	// Gradle. Vacío conserva la detección automática de siempre.
+	Sources   config.Sources
+	Resources config.Resources
+	// ApplicationIDSuffix y ResValues son propios de la variante que se está
+	// compilando (debug o release).
+	ApplicationIDSuffix string
+	ResValues           []config.ResValue
 	// ExcludeAssets son rutas relativas a assets/ que no se empaquetan.
 	ExcludeAssets []string
 	// Assets son reglas de copia ejecutadas antes de compilar recursos.
@@ -117,6 +129,136 @@ func flavorSourceDir(appDir, flavor string) string {
 		return ""
 	}
 	return dir
+}
+
+// configuredSourceDirs resuelve los directorios de un sourceSet. Las rutas
+// declaradas en rain.toml son relativas al módulo; sin declaración se usa la
+// que corresponde al layout detectado.
+func configuredSourceDirs(appDir string, configured []string, def string) []string {
+	// El directorio por defecto ya viene resuelto (por ejemplo
+	// app/src/main/res): solo las rutas declaradas son relativas al módulo.
+	if len(configured) == 0 {
+		if def == "" {
+			return nil
+		}
+		return []string{filepath.Clean(def)}
+	}
+	out := make([]string, 0, len(configured))
+	for _, dir := range configured {
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(appDir, filepath.FromSlash(dir))
+		}
+		out = append(out, filepath.Clean(dir))
+	}
+	if len(out) == 0 && def != "" {
+		out = append(out, filepath.Clean(def))
+	}
+	return out
+}
+
+// javaDirs y kotlinDirs son los directorios que se compilan. Con sourceSets
+// declarados se usan solo esos; sin ellos se mantiene el recorrido de siempre
+// sobre la raíz de fuentes (necesario para el layout plano).
+func (c Config) javaDirs() []string {
+	return configuredSourceDirs(c.AppDir, c.Sources.JavaDirs, sourceRoot(c.AppDir))
+}
+
+func (c Config) kotlinDirs() []string {
+	return configuredSourceDirs(c.AppDir, c.Sources.KotlinDirs, sourceRoot(c.AppDir))
+}
+
+func (c Config) resDirs() []string {
+	return configuredSourceDirs(c.AppDir, c.Sources.ResDirs, resPath(c.AppDir))
+}
+
+func (c Config) assetDirs() []string {
+	return configuredSourceDirs(c.AppDir, c.Sources.AssetsDirs, filepath.Join(sourceRoot(c.AppDir), "assets"))
+}
+
+// manifestFile es el manifest del módulo, que sourceSets puede colocar fuera
+// de la raíz de fuentes habitual.
+func (c Config) manifestFile() string {
+	if c.Sources.Manifest == "" {
+		return manifestPath(c.AppDir)
+	}
+	if filepath.IsAbs(c.Sources.Manifest) {
+		return filepath.Clean(c.Sources.Manifest)
+	}
+	return filepath.Join(c.AppDir, filepath.FromSlash(c.Sources.Manifest))
+}
+
+// sourceExcludes prepara exclude_sources: prefijos de directorio y globs con
+// comodines. Las rutas son relativas a la raíz del proyecto, igual que en
+// exclude_assets, para que un patrón funcione tanto en layout plano como en
+// módulos app/.
+func (c Config) sourceExcludes() ([]string, []*regexp.Regexp) {
+	var prefixes []string
+	var patterns []string
+	for _, item := range c.ExcludeSources {
+		clean := strings.Trim(filepath.ToSlash(filepath.Clean(item)), "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		prefixes = append(prefixes, clean)
+		if strings.ContainsAny(clean, "*?") {
+			patterns = append(patterns, clean)
+		}
+	}
+	return prefixes, compileAssetGlobs(patterns)
+}
+
+// excludedSource indica si un fichero debe quedar fuera de la compilación.
+func (c Config) excludedSource(path string, prefixes []string, globs []*regexp.Regexp) bool {
+	rel, err := filepath.Rel(c.projectRoot(), path)
+	if err != nil {
+		rel = path
+	}
+	rel = filepath.ToSlash(rel)
+	for _, prefix := range prefixes {
+		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
+			return true
+		}
+	}
+	return matchesAssetGlob(rel, globs)
+}
+
+// sourceFiles recoge las fuentes con la extensión dada en los directorios
+// configurados, aplicando exclude_sources y evitando duplicados.
+func (c Config) sourceFiles(ext string, dirs []string, skipDirs ...string) ([]string, error) {
+	prefixes, globs := c.sourceExcludes()
+	skips := skipDirSet(skipDirs)
+	seen := map[string]bool{}
+	var out []string
+	for _, dir := range dirs {
+		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if skips[filepath.Clean(path)] {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ext) || c.excludedSource(path, prefixes, globs) {
+				return nil
+			}
+			clean := filepath.Clean(path)
+			if !seen[clean] {
+				seen[clean] = true
+				out = append(out, clean)
+			}
+			return nil
+		})
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // assetGlobExpr convierte un glob en regexp. ** cruza directorios (y **/ puede
@@ -191,13 +333,14 @@ func (c Config) projectRoot() string {
 // Todo lo que se empaqueta pasa por aquí, así que hashear este directorio
 // basta para invalidar el APK base cuando cambia cualquier asset.
 func (c Config) prepareAssets() (string, error) {
-	src := filepath.Join(sourceRoot(c.AppDir), "assets")
+	dirs := c.assetDirs()
+	src := dirs[0]
 	// CLI pasa AppDir relativo ("app") mientras projectRoot es absoluto: sin
 	// normalizar, filepath.Rel(src, to) falla aunque ambas rutas sean la misma.
 	if abs, err := filepath.Abs(src); err == nil {
 		src = abs
 	}
-	if len(c.ExcludeAssets) == 0 && len(c.Assets.Copy) == 0 {
+	if len(dirs) == 1 && len(c.ExcludeAssets) == 0 && len(c.Assets.Copy) == 0 {
 		return src, nil
 	}
 
@@ -226,31 +369,37 @@ func (c Config) prepareAssets() (string, error) {
 		return false
 	}
 
-	// Ficheros ya presentes en assets/, salvo los excluidos.
-	if err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	// Ficheros de todos los directorios de assets declarados, salvo los
+	// excluidos. Como en Gradle, el último directorio gana en caso de colisión.
+	for _, dir := range dirs {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
 		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if isExcluded(rel) {
-			if info.IsDir() {
-				return filepath.SkipDir
+		if err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
 			}
-			return nil
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			if isExcluded(rel) {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info.IsDir() {
+				return nil
+			}
+			dest := filepath.Join(dst, rel)
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			return copyFile(path, dest)
+		}); err != nil && !os.IsNotExist(err) {
+			return "", err
 		}
-		if info.IsDir() {
-			return nil
-		}
-		dest := filepath.Join(dst, rel)
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		return copyFile(path, dest)
-	}); err != nil && !os.IsNotExist(err) {
-		return "", err
 	}
 
 	root := c.projectRoot()
@@ -324,6 +473,165 @@ func (c Config) prepareAssets() (string, error) {
 	return dst, nil
 }
 
+// prepareResourceCopies ejecuta las reglas [[resources.copy]] en un directorio
+// de build, sin tocar los ficheros del proyecto. Cada directorio de recursos
+// destino tiene su propio subdirectorio para que aapt2 los vea por separado.
+func (c Config) prepareResourceCopies() ([]string, error) {
+	if len(c.Resources.Copy) == 0 {
+		return nil, nil
+	}
+	resDirs := c.resDirs()
+	stageRoot := filepath.Join(c.BuildDir, "gen-res")
+	if err := os.RemoveAll(stageRoot); err != nil {
+		return nil, err
+	}
+
+	root := c.projectRoot()
+	used := map[int]bool{}
+	for _, rule := range c.Resources.Copy {
+		if rule.From == "" || rule.To == "" {
+			return nil, fmt.Errorf("[[resources.copy]] necesita from y to")
+		}
+		from := rule.From
+		if !filepath.IsAbs(from) {
+			from = filepath.Join(root, from)
+		}
+		to := rule.To
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(root, to)
+		}
+		index := -1
+		rel := ""
+		for i, dir := range resDirs {
+			// Los directorios configurados son relativos al módulo, pero `to`
+			// ya está resuelto desde la raíz: sin normalizar, Rel falla.
+			absDir := dir
+			if !filepath.IsAbs(absDir) {
+				var err error
+				absDir, err = filepath.Abs(absDir)
+				if err != nil {
+					return nil, err
+				}
+			}
+			candidate, err := filepath.Rel(absDir, to)
+			if err != nil || candidate == ".." || strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
+				continue
+			}
+			index, rel = i, candidate
+			break
+		}
+		if index < 0 {
+			ui.Warn("[[resources.copy]]: %s no está dentro de un directorio de recursos, se omite", rule.To)
+			continue
+		}
+		destRoot := filepath.Join(stageRoot, strconv.Itoa(index))
+		if rel != "." {
+			destRoot = filepath.Join(destRoot, rel)
+		}
+		// from puede ser un fichero suelto (p. ej. un layout raw), no solo
+		// un directorio. En ese caso se recorre su directorio y se filtra por
+		// el nombre, para que el fichero llegue a la ruta completa de destino.
+		fromInfo, err := os.Stat(from)
+		if err != nil {
+			ui.Warn("[[resources.copy]]: no existe %s, se omite", from)
+			continue
+		}
+		soloFichero := ""
+		if !fromInfo.IsDir() {
+			soloFichero = filepath.Base(from)
+			from = filepath.Dir(from)
+		}
+		include, exclude := compileAssetGlobs(rule.Include), compileAssetGlobs(rule.Exclude)
+		copied := 0
+		err = filepath.Walk(from, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(from, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if soloFichero != "" && rel != soloFichero {
+				return nil
+			}
+			if len(include) > 0 && !matchesAssetGlob(rel, include) {
+				return nil
+			}
+			if matchesAssetGlob(rel, exclude) {
+				return nil
+			}
+			dest := filepath.Join(destRoot, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			if err := copyFile(path, dest); err != nil {
+				return err
+			}
+			copied++
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("copiando recursos de %s: %w", from, err)
+		}
+		used[index] = true
+		ui.VerboseLog("%d recursos copiados de %s a %s", copied, from, to)
+	}
+
+	var dirs []string
+	for index := range used {
+		dirs = append(dirs, filepath.Join(stageRoot, strconv.Itoa(index)))
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+// prepareResValues genera el values/ que Gradle crea con resValue(...). Se
+// escribe dentro de build/ y se añade al final de los directorios de recursos
+// para que sobrescriba los valores del proyecto, igual que hace la variante.
+func (c Config) prepareResValues() (string, error) {
+	if len(c.ResValues) == 0 {
+		return "", nil
+	}
+	resDir := filepath.Join(c.BuildDir, "res-values")
+	if err := os.RemoveAll(resDir); err != nil {
+		return "", err
+	}
+	valuesDir := filepath.Join(resDir, "values")
+	if err := os.MkdirAll(valuesDir, 0o755); err != nil {
+		return "", err
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n<resources>\n")
+	for _, value := range c.ResValues {
+		if !resNameRe.MatchString(value.Type) || !resNameRe.MatchString(value.Name) {
+			return "", fmt.Errorf("resValue con tipo o nombre no válido: %q/%q", value.Type, value.Name)
+		}
+		var escapedValue, escapedName bytes.Buffer
+		if err := xml.EscapeText(&escapedValue, []byte(value.Value)); err != nil {
+			return "", err
+		}
+		if err := xml.EscapeText(&escapedName, []byte(value.Name)); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&buf, "  <%s name=\"%s\">%s</%s>\n", value.Type, escapedName.String(), escapedValue.String(), value.Type)
+	}
+	buf.WriteString("</resources>\n")
+
+	path := filepath.Join(valuesDir, "rain-resvalues.xml")
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		return "", err
+	}
+	return resDir, nil
+}
+
+// resNameRe evita que un tipo o nombre de resValue rompa el XML generado.
+var resNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+
 func manifestPath(appDir string) string {
 	return filepath.Join(sourceRoot(appDir), "AndroidManifest.xml")
 }
@@ -354,6 +662,16 @@ var reManifestPlaceholder = regexp.MustCompile(`\$\{([^}]+)\}`)
 
 // reManifestTag busca la etiqueta de apertura del <manifest>.
 var reManifestTag = regexp.MustCompile(`<manifest(\s[^>]*)?>`)
+
+// renameManifestPackageFlags aplica el applicationIdSuffix al APK final sin
+// cambiar el package que aapt2 usa para generar R.java: AGP genera las clases R
+// en el namespace, no en el id de la variante.
+func renameManifestPackageFlags(cfg Config) []string {
+	if cfg.ApplicationIDSuffix == "" {
+		return nil
+	}
+	return []string{"--rename-manifest-package", cfg.Package + cfg.ApplicationIDSuffix}
+}
 
 // dexEntryRe reconoce los DEX de multidex (classes.dex, classes2.dex...).
 var dexEntryRe = regexp.MustCompile(`^classes\d*\.dex$`)
@@ -386,8 +704,8 @@ func substituteManifestPlaceholders(src, dst string, cfg Config) (string, error)
 	}
 
 	replacer := strings.NewReplacer(
-		"${applicationId}", cfg.Package,
-		"${applicationIdSuffix}", "",
+		"${applicationId}", cfg.Package+cfg.ApplicationIDSuffix,
+		"${applicationIdSuffix}", cfg.ApplicationIDSuffix,
 		"${namespace}", cfg.Package,
 		"${versionName}", cfg.VersionName,
 		"${versionCode}", strconv.Itoa(cfg.VersionCode),
@@ -407,6 +725,9 @@ func substituteManifestPlaceholders(src, dst string, cfg Config) (string, error)
 	}
 
 	if needsPackage {
+		// El package que ve aapt2 debe ser el namespace del código: de él
+		// deriva el R.java. El applicationId con sufijo se aplica después con
+		// --rename-manifest-package al enlazar el APK.
 		content = reManifestTag.ReplaceAllString(content, `<manifest package="`+cfg.Package+`"$1>`)
 	}
 
@@ -653,24 +974,34 @@ func hashFile(path string) ([]byte, error) {
 // una dependencia cambia de versión, sus recursos cambian, y el APK base debe
 // rehacerse aunque los recursos de la app no se hayan tocado.
 func computeResourceHash(appDir, assetsDir string, extraPaths ...string) (string, error) {
+	return computeConfigResourceHash(Config{AppDir: appDir}, assetsDir, extraPaths...)
+}
+
+// computeConfigResourceHash es la versión que tiene en cuenta los sourceSets
+// declarados: todos los directorios de recursos, el manifest elegido y los
+// directorios generados por las reglas de copia.
+func computeConfigResourceHash(cfg Config, assetsDir string, extraPaths ...string) (string, error) {
 	var files []string
-	resDir := resPath(appDir)
-	manifest := manifestPath(appDir)
 	if assetsDir == "" {
-		assetsDir = filepath.Join(sourceRoot(appDir), "assets")
+		if dirs := cfg.assetDirs(); len(dirs) > 0 {
+			assetsDir = dirs[0]
+		}
 	}
 
-	if err := filepath.Walk(resDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	for _, resDir := range cfg.resDirs() {
+		if err := filepath.Walk(resDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info != nil && !info.IsDir() {
+				files = append(files, path)
+			}
+			return nil
+		}); err != nil && !os.IsNotExist(err) {
+			return "", err
 		}
-		if info != nil && !info.IsDir() {
-			files = append(files, path)
-		}
-		return nil
-	}); err != nil && !os.IsNotExist(err) {
-		return "", err
 	}
+	manifest := cfg.manifestFile()
 	if _, err := os.Stat(manifest); err == nil {
 		files = append(files, manifest)
 	}
@@ -912,6 +1243,22 @@ func computeConfigJavaHash(cfg Config, genDir string) (string, error) {
 		files = append(files, javaFiles...)
 		files = append(files, kotlinFiles...)
 	}
+	if len(cfg.Sources.JavaDirs) > 0 || len(cfg.Sources.KotlinDirs) > 0 {
+		for _, dir := range cfg.javaDirs() {
+			javaFiles, err := cfg.sourceFiles(".java", []string{dir}, cfg.BuildDir)
+			if err != nil {
+				return "", err
+			}
+			files = append(files, javaFiles...)
+		}
+		for _, dir := range cfg.kotlinDirs() {
+			kotlinFiles, err := cfg.sourceFiles(".kt", []string{dir}, cfg.BuildDir)
+			if err != nil {
+				return "", err
+			}
+			files = append(files, kotlinFiles...)
+		}
+	}
 	if !cfg.NoNativeLibs {
 		for _, path := range localNativeLibs(cfg.AppDir, cfg.nativeLibsExtraDir()) {
 			files = append(files, path)
@@ -921,6 +1268,14 @@ func computeConfigJavaHash(cfg Config, genDir string) (string, error) {
 
 	h := sha256.New()
 	_, _ = h.Write([]byte(base))
+	// El sufijo cambia el BuildConfig.java generado aunque no se toque ninguna
+	// fuente: entra en la clave para no reutilizar un DEX con otro applicationId.
+	_, _ = h.Write([]byte(cfg.ApplicationIDSuffix))
+	// Cambiar la lista de exclusiones cambia lo que se compila aunque no se
+	// toque ningún fichero: los patrones también entran en la clave.
+	for _, pattern := range cfg.ExcludeSources {
+		_, _ = h.Write([]byte(pattern))
+	}
 	for _, path := range files {
 		sum, err := hashFile(path)
 		if err != nil {
@@ -1190,13 +1545,22 @@ func Run(cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("preparando assets: %w", err)
 	}
-	resInputs := cfg.libraryResourceInputs()
+	generatedRes, err := cfg.prepareResourceCopies()
+	if err != nil {
+		return fmt.Errorf("preparando copias de recursos: %w", err)
+	}
+	if valuesDir, err := cfg.prepareResValues(); err != nil {
+		return fmt.Errorf("preparando resValues: %w", err)
+	} else if valuesDir != "" {
+		generatedRes = append(generatedRes, valuesDir)
+	}
+	resInputs := append(cfg.libraryResourceInputs(), generatedRes...)
 	if flavor := flavorSourceDir(cfg.AppDir, cfg.Flavor); flavor != "" {
 		if flavorRes := filepath.Join(flavor, "res"); dirExists(flavorRes) {
 			resInputs = append(resInputs, flavorRes)
 		}
 	}
-	currentResHash, err := computeResourceHash(cfg.AppDir, assetsDir, resInputs...)
+	currentResHash, err := computeConfigResourceHash(cfg, assetsDir, resInputs...)
 	if err != nil {
 		return fmt.Errorf("hash de recursos: %w", err)
 	}
@@ -1217,38 +1581,56 @@ func Run(cfg Config) error {
 		if err := os.MkdirAll(genDir, 0755); err != nil {
 			return fmt.Errorf("creando directorio gen: %w", err)
 		}
-		resDir := resPath(cfg.AppDir)
-		manifest := manifestPath(cfg.AppDir)
+		allResDirs := append(cfg.resDirs(), generatedRes...)
+		manifest := cfg.manifestFile()
 		if !fileExists(manifest) {
 			return fmt.Errorf("no se encontró AndroidManifest.xml en %s", sourceRoot(cfg.AppDir))
 		}
 
+		// Cada directorio de recursos se compila por separado y se fusiona en
+		// flatDir. Los directorios posteriores (generados, variante) sobrescriben
+		// los .flat del mismo nombre, igual que el overlay de Gradle.
 		var appFlatFiles []string
-		if dirExists(resDir) {
-			if err := os.RemoveAll(flatDir); err != nil {
-				return fmt.Errorf("limpiando recursos planos: %w", err)
+		flatNames := map[string]bool{}
+		if err := os.RemoveAll(flatDir); err != nil {
+			return fmt.Errorf("limpiando recursos planos: %w", err)
+		}
+		if err := os.MkdirAll(flatDir, 0755); err != nil {
+			return fmt.Errorf("creando directorio de recursos planos: %w", err)
+		}
+		for i, resDir := range allResDirs {
+			if !dirExists(resDir) {
+				continue
 			}
-			if err := os.MkdirAll(flatDir, 0755); err != nil {
-				return fmt.Errorf("creando directorio de recursos planos: %w", err)
+			compiled := filepath.Join(flatDir, "src"+strconv.Itoa(i))
+			if err := os.MkdirAll(compiled, 0o755); err != nil {
+				return err
 			}
-
-			cmd := exec.Command("aapt2", "compile", "--dir", resDir, "-o", flatDir)
+			cmd := exec.Command("aapt2", "compile", "--dir", resDir, "-o", compiled)
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("aapt2 compile: %w", err)
+				return fmt.Errorf("aapt2 compile (%s): %w", resDir, err)
 			}
-
-			entries, err := os.ReadDir(flatDir)
+			entries, err := os.ReadDir(compiled)
 			if err != nil {
 				return fmt.Errorf("leyendo recursos planos: %w", err)
 			}
 			for _, e := range entries {
-				if strings.HasSuffix(e.Name(), ".flat") {
-					appFlatFiles = append(appFlatFiles, filepath.Join(flatDir, e.Name()))
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".flat") {
+					continue
+				}
+				dest := filepath.Join(flatDir, e.Name())
+				if err := copyFile(filepath.Join(compiled, e.Name()), dest); err != nil {
+					return err
+				}
+				if !flatNames[e.Name()] {
+					flatNames[e.Name()] = true
+					appFlatFiles = append(appFlatFiles, dest)
 				}
 			}
-		} else {
+		}
+		if len(appFlatFiles) == 0 {
 			ui.VerboseLog("sin directorio res/, se enlaza solo el manifest")
 		}
 
@@ -1276,10 +1658,6 @@ func Run(cfg Config) error {
 				if err := os.MkdirAll(flatDir, 0o755); err != nil {
 					return err
 				}
-				yaVisto := make(map[string]bool, len(appFlatFiles))
-				for _, f := range appFlatFiles {
-					yaVisto[filepath.Base(f)] = true
-				}
 				for _, e := range entries {
 					if e.IsDir() || !strings.HasSuffix(e.Name(), ".flat") {
 						continue
@@ -1287,9 +1665,9 @@ func Run(cfg Config) error {
 					if err := copyFile(filepath.Join(flavorFlat, e.Name()), filepath.Join(flatDir, e.Name())); err != nil {
 						return err
 					}
-					if !yaVisto[e.Name()] {
+					if !flatNames[e.Name()] {
+						flatNames[e.Name()] = true
 						appFlatFiles = append(appFlatFiles, filepath.Join(flatDir, e.Name()))
-						yaVisto[e.Name()] = true
 					}
 				}
 				ui.VerboseLog("recursos de la variante %s fusionados", cfg.Flavor)
@@ -1370,6 +1748,7 @@ func Run(cfg Config) error {
 		if dirExists(assetsDir) {
 			args = append(args, "-A", assetsDir)
 		}
+		args = append(args, renameManifestPackageFlags(cfg)...)
 
 		var libFlatFiles []string
 		libRes, extraPackages, err := cfg.prepareLibraryResources(cfg.Libs)
@@ -1447,7 +1826,7 @@ public final class BuildConfig {
     public static final int VERSION_CODE = %d;
     public static final String VERSION_NAME = "%s";
 }
-`, cfg.Package, debugValue, cfg.Package, buildType, cfg.VersionCode, cfg.VersionName)
+`, cfg.Package, debugValue, cfg.Package+cfg.ApplicationIDSuffix, buildType, cfg.VersionCode, cfg.VersionName)
 
 	buildConfigPath := filepath.Join(buildConfigDir, "BuildConfig.java")
 	if err := os.WriteFile(buildConfigPath, []byte(buildConfigContent), 0644); err != nil {
@@ -1828,21 +2207,21 @@ func compileSources(cfg Config, genDir, objDir string) ([]string, error) {
 		return nil, fmt.Errorf("creando el directorio de objetos: %w", err)
 	}
 
-	kotlinFiles, err := collectKotlinFiles(sourceRoot(cfg.AppDir), cfg.BuildDir)
+	kotlinFiles, err := cfg.sourceFiles(".kt", cfg.kotlinDirs(), cfg.BuildDir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("buscando fuentes Kotlin: %w", err)
 	}
-	javaFiles, err := collectJavaSources(sourceRoot(cfg.AppDir), cfg.BuildDir)
-	if err != nil && !os.IsNotExist(err) {
+	javaFiles, err := cfg.sourceFiles(".java", cfg.javaDirs(), cfg.BuildDir)
+	if err != nil {
 		return nil, fmt.Errorf("buscando fuentes Java: %w", err)
 	}
 	if flavor := flavorSourceDir(cfg.AppDir, cfg.Flavor); flavor != "" {
-		kotlinFlavor, err := collectKotlinFiles(filepath.Join(flavor, "kotlin"), cfg.BuildDir)
+		kotlinFlavor, err := cfg.sourceFiles(".kt", []string{filepath.Join(flavor, "kotlin")}, cfg.BuildDir)
 		if err != nil {
 			return nil, err
 		}
-		javaFlavor, err := collectJavaSources(filepath.Join(flavor, "java"), cfg.BuildDir)
-		if err != nil && !os.IsNotExist(err) {
+		javaFlavor, err := cfg.sourceFiles(".java", []string{filepath.Join(flavor, "java")}, cfg.BuildDir)
+		if err != nil {
 			return nil, fmt.Errorf("buscando fuentes Java de la variante: %w", err)
 		}
 		kotlinFiles = append(kotlinFiles, kotlinFlavor...)
@@ -2661,26 +3040,13 @@ func (c Config) composePlugin() string {
 // El callback opcional permite examinar cada fuente durante el mismo paseo,
 // sin recorrer el árbol dos veces cuando además hay que detectar Compose.
 func (c Config) findKotlinSources(inspect ...func(string)) []string {
-	var sources []string
-	_ = filepath.Walk(sourceRoot(c.AppDir), func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info != nil && info.IsDir() {
-			if c.BuildDir != "" && filepath.Clean(path) == filepath.Clean(c.BuildDir) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info == nil || !strings.HasSuffix(path, ".kt") {
-			return nil
-		}
-		sources = append(sources, path)
-		if len(inspect) > 0 && inspect[0] != nil {
-			inspect[0](path)
-		}
-		return nil
-	})
+	sources, err := c.sourceFiles(".kt", c.kotlinDirs(), c.BuildDir)
+	if err != nil || len(inspect) == 0 || inspect[0] == nil {
+		return sources
+	}
+	for _, path := range sources {
+		inspect[0](path)
+	}
 	return sources
 }
 

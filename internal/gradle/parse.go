@@ -1,7 +1,10 @@
 package gradle
 
 import (
+	"fmt"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -401,6 +404,257 @@ var reJavaVersion = regexp.MustCompile(`(?:JavaVersion|JvmTarget)\.(?:VERSION_|J
 // "JavaVersion.VERSION_17" o "org.jetbrains...JvmTarget.JVM_1_8".
 func javaVersion(src string) int {
 	if m := reJavaVersion.FindStringSubmatch(src); m != nil {
+		return atoiSafe(m[1])
+	}
+	return 0
+}
+
+// reNamedBlock reconoce los bloques con nombre del Kotlin DSL:
+// named("main") { ... }, getByName("debug") { ... }, create("release") { ... }.
+var reNamedBlock = regexp.MustCompile(`(?:named|getByName|create|register)\s*\(\s*"([^"]+)"\s*\)\s*\{`)
+
+// reResValue reconoce resValue("tipo", "nombre", "valor").
+var reResValue = regexp.MustCompile(`resValue\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)`)
+
+// findNamedBlocks reúne los bloques con nombre de src en un mapa. Se aceptan
+// tanto named("main") { ... } como main { ... }, que son equivalentes en el
+// DSL de Gradle.
+func findNamedBlocks(src string) map[string]string {
+	clean := stripComments(src)
+	ends := braceEnds(clean)
+	out := map[string]string{}
+
+	for _, m := range reNamedBlock.FindAllStringSubmatchIndex(clean, -1) {
+		// El patrón termina en "{", así que m[1]-1 es la llave de apertura;
+		// m[2]:m[3] es el nombre entre comillas.
+		open := m[1] - 1
+		if open < 0 || clean[open] != '{' {
+			continue
+		}
+		if end, ok := ends[open]; ok {
+			out[clean[m[2]:m[3]]] = clean[open+1 : end]
+		}
+	}
+
+	for i := 0; i < len(clean); i++ {
+		if !isIdentChar(clean[i]) || (i > 0 && isIdentChar(clean[i-1])) {
+			continue
+		}
+		j := i
+		for j < len(clean) && isIdentChar(clean[j]) {
+			j++
+		}
+		k := j
+		for k < len(clean) && isBlockSpace(clean[k]) {
+			k++
+		}
+		if k >= len(clean) || clean[k] != '{' {
+			i = j - 1
+			continue
+		}
+		name := clean[i:j]
+		if _, exists := out[name]; exists {
+			i = j - 1
+			continue
+		}
+		if end, ok := ends[k]; ok {
+			out[name] = clean[k+1 : end]
+			i = end
+		}
+	}
+	return out
+}
+
+// gradleSrcDirs lee los directorios de un source set. Cubre las tres formas
+// habituales del DSL: srcDirs("a", "b"), srcDirs = listOf("a", "b") y
+// srcDir("a"). Las expresiones con variables se omiten: no se puede saber a
+// qué directorio apuntan sin ejecutar Gradle.
+func gradleSrcDirs(body, prefix string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(value string) {
+		value = strings.TrimSpace(strings.Trim(value, `"`))
+		if value == "" || strings.Contains(value, "$") || strings.Contains(value, "(") {
+			return
+		}
+		clean := filepath.ToSlash(filepath.Clean(value))
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+
+	re := cachedRegex(regexp.QuoteMeta(prefix) + `\.(?:srcDirs|setSrcDirs)\s*(?:=|\+=)?\s*(?:listOf\s*)?\(([^)]*)\)`)
+	for _, m := range re.FindAllStringSubmatch(body, -1) {
+		for _, value := range splitStrings(m[1]) {
+			add(value)
+		}
+	}
+	for _, args := range findCalls(body, prefix+".srcDir") {
+		for _, value := range splitStrings(args) {
+			add(value)
+		}
+	}
+	return out
+}
+
+// parseSourceSets lee android.sourceSets.main. Sin bloque sourceSets se deja
+// todo vacío para que rain use su detección habitual.
+func parseSourceSets(src string) (SourceSets, []string) {
+	var ss SourceSets
+	block, ok := findBlock(src, "sourceSets")
+	if !ok {
+		return ss, nil
+	}
+	named := findNamedBlocks(block)
+	main := named["main"]
+	var warnings []string
+	if main == "" {
+		main = block
+	}
+	if strings.Contains(main, "srcDir") && strings.Contains(main, "$") {
+		warnings = append(warnings, "sourceSets usa rutas calculadas: las que tienen variables se han omitido")
+	}
+	ss.Manifest = stringValue(main, "manifest.srcFile")
+	ss.JavaDirs = gradleSrcDirs(main, "java")
+	ss.KotlinDirs = gradleSrcDirs(main, "kotlin")
+	ss.ResDirs = gradleSrcDirs(main, "res")
+	ss.AssetsDirs = gradleSrcDirs(main, "assets")
+	return ss, warnings
+}
+
+// parseResValues extrae las llamadas resValue(...) de un bloque.
+func parseResValues(src string) []ResValue {
+	var out []ResValue
+	for _, m := range reResValue.FindAllStringSubmatch(src, -1) {
+		value, err := strconv.Unquote(`"` + m[3] + `"`)
+		if err != nil {
+			value = m[3]
+		}
+		out = append(out, ResValue{Type: m[1], Name: m[2], Value: value})
+	}
+	return out
+}
+
+// parseBuildTypes importa de cada buildType lo que affecta al APK: el sufijo
+// del applicationId y los resValue propios de la variante.
+func parseBuildTypes(src string) []BuildType {
+	block, ok := findBlock(src, "buildTypes")
+	if !ok {
+		return nil
+	}
+	named := findNamedBlocks(block)
+	var out []BuildType
+	for _, name := range []string{"debug", "release"} {
+		body, ok := named[name]
+		if !ok {
+			continue
+		}
+		out = append(out, BuildType{
+			Name:                name,
+			ApplicationIDSuffix: stringValue(body, "applicationIdSuffix"),
+			ResValues:           parseResValues(body),
+		})
+	}
+	return out
+}
+
+// quotedArgs devuelve los argumentos de cadena de todas las llamadas name(...)
+// de un bloque (from, into, include, exclude...).
+func quotedArgs(src, name string) []string {
+	var out []string
+	for _, args := range findCalls(src, name) {
+		for _, value := range splitStrings(args) {
+			if strings.Contains(value, "(") || strings.Contains(value, "$") {
+				continue
+			}
+			out = append(out, filepath.ToSlash(filepath.Clean(value)))
+		}
+	}
+	return out
+}
+
+// parseCopyTasks busca tareas Copy que llenen directorios de recursos. Se
+// reconocen las formas register<Copy>, registering(Copy::class) y
+// create(..., Copy::class), tanto con nombre de tarea como con "by tasks".
+func parseCopyTasks(src string) []CopyTask {
+	clean := stripComments(src)
+	ends := braceEnds(clean)
+	var out []CopyTask
+
+	for i := 0; i < len(clean); i++ {
+		if clean[i] != '{' {
+			continue
+		}
+		end, ok := ends[i]
+		if !ok {
+			continue
+		}
+		body := clean[i+1 : end]
+		start := i - 220
+		if start < 0 {
+			start = 0
+		}
+		prefix := clean[start:i]
+		if !strings.Contains(prefix, "Copy::class") &&
+			!strings.Contains(prefix, "register<Copy>") &&
+			!strings.Contains(prefix, "create<Copy>") {
+			i = end
+			continue
+		}
+		from := quotedArgs(body, "from")
+		into := quotedArgs(body, "into")
+		if len(from) == 0 || len(into) == 0 {
+			i = end
+			continue
+		}
+		name := fmt.Sprintf("copy%d", len(out)+1)
+		// Se toma la última declaración del prefijo: si no, dos tareas
+		// seguidas heredarían el nombre de la primera.
+		if m := cachedRegex(`val\s+([A-Za-z_][A-Za-z0-9_]*)\s+by`).FindAllStringSubmatch(prefix, -1); len(m) > 0 {
+			name = m[len(m)-1][1]
+		} else if m := cachedRegex(`tasks\.(?:register|create)(?:<Copy>)?\s*\(\s*"([^"]+)"`).FindStringSubmatch(prefix); m != nil {
+			name = m[1]
+		}
+		out = append(out, CopyTask{
+			Name:    name,
+			From:    from[0],
+			To:      into[0],
+			Include: quotedArgs(body, "include"),
+			Exclude: quotedArgs(body, "exclude"),
+		})
+		i = end
+	}
+
+	// Solo interesan las tareas que preBuild ejecuta: el resto de Copy del
+	// fichero puede generar artefactos que no se empaquetan.
+	if pre, ok := findNamedBlocks(clean)["preBuild"]; ok {
+		var conectadas []string
+		for _, args := range findCalls(pre, "dependsOn") {
+			conectadas = append(conectadas, splitStrings(args)...)
+		}
+		if len(conectadas) > 0 {
+			filtradas := out[:0]
+			for _, task := range out {
+				for _, name := range conectadas {
+					if task.Name == name {
+						filtradas = append(filtradas, task)
+						break
+					}
+				}
+			}
+			out = filtradas
+		}
+	}
+	return out
+}
+
+// compileSdkValue lee compileSdk o compileSdkVersion ("android-36" incluido).
+func compileSdkValue(src string) int {
+	if n := intValue(src, "compileSdk"); n > 0 {
+		return n
+	}
+	if m := cachedRegex(`compileSdkVersion\s*=\s*"(?:android-)?(\d+)"`).FindStringSubmatch(src); m != nil {
 		return atoiSafe(m[1])
 	}
 	return 0

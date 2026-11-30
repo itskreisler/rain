@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -233,6 +234,7 @@ func TestConfigBuildFields(t *testing.T) {
 		&gotBuild.ProguardFiles, &wantBuild.ProguardFiles,
 		&gotBuild.DebugDependencies, &wantBuild.DebugDependencies,
 		&gotBuild.ReleaseDependencies, &wantBuild.ReleaseDependencies,
+		&gotBuild.ExcludeSources, &wantBuild.ExcludeSources,
 	} {
 		if len(*p) == 0 {
 			*p = nil
@@ -240,6 +242,112 @@ func TestConfigBuildFields(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotBuild, wantBuild) {
 		t.Errorf("Build = %+v, quiero %+v", got.Build, original.Build)
+	}
+}
+
+// TestConfigNuevasTablasRoundTrip comprueba que las opciones importadas de
+// Gradle sobreviven a Write+Read. Sin esto, rain gradle escribía un rain.toml
+// que el propio rain no sabía leer.
+func TestConfigNuevasTablasRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rain.toml")
+
+	original := Config{
+		Mode: "completo",
+		Build: Build{
+			ExcludeSources: []string{"test/**"},
+		},
+		Sources: Sources{
+			Manifest:   "AndroidManifest.xml",
+			JavaDirs:   []string{"srcs/java"},
+			KotlinDirs: []string{"srcs/kotlin"},
+			ResDirs:    []string{"res", "build/generated-resources"},
+			AssetsDirs: []string{"assets"},
+		},
+		Resources: Resources{Copy: []AssetCopy{{
+			From:    "layouts",
+			To:      "build/generated-resources/xml",
+			Include: []string{"*.xml"},
+			Exclude: []string{"ignore.xml"},
+		}}},
+		Variants: Variants{
+			Debug: Variant{
+				ApplicationIDSuffix: ".debug",
+				ResValues:           []ResValue{{Type: "string", Name: "app_name", Value: "Debug"}},
+			},
+			Release: Variant{
+				ResValues: []ResValue{{Type: "string", Name: "app_name", Value: "Final"}},
+			},
+		},
+	}
+	if err := Write(path, original); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !reflect.DeepEqual(got.Sources, original.Sources) {
+		t.Errorf("Sources = %+v, quiero %+v", got.Sources, original.Sources)
+	}
+	if !reflect.DeepEqual(got.Resources, original.Resources) {
+		t.Errorf("Resources = %+v, quiero %+v", got.Resources, original.Resources)
+	}
+	if !reflect.DeepEqual(got.Variants, original.Variants) {
+		t.Errorf("Variants = %+v, quiero %+v", got.Variants, original.Variants)
+	}
+	if len(got.Build.ExcludeSources) != 1 || got.Build.ExcludeSources[0] != "test/**" {
+		t.Errorf("ExcludeSources = %v", got.Build.ExcludeSources)
+	}
+}
+
+// bloqueTOMLDelReadme extrae el primer bloque ```toml y normaliza CRLF, como
+// puede traer el checkout en Windows.
+func bloqueTOMLDelReadme(data []byte) (string, bool) {
+	readme := strings.ReplaceAll(string(data), "\r\n", "\n")
+	inicio := strings.Index(readme, "```toml\n")
+	if inicio < 0 {
+		return "", false
+	}
+	resto := readme[inicio+len("```toml\n"):]
+	fin := strings.Index(resto, "```")
+	if fin < 0 {
+		return "", false
+	}
+	return resto[:fin], true
+}
+
+// TestEjemploReadmeEsValido evita que la referencia de rain.toml se desync de
+// el parser: si una clave cambia de nombre o de tabla, el ejemplo deja de
+// compilar y el test falla antes de que el usuario copie un TOML roto.
+func TestEjemploReadmeEsValido(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, ok := bloqueTOMLDelReadme(data)
+	if !ok {
+		t.Fatal("no hay bloque toml en README.md")
+	}
+	path := filepath.Join(t.TempDir(), "rain.toml")
+	if err := os.WriteFile(path, []byte(block), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(path); err != nil {
+		t.Errorf("el ejemplo de README.md no es válido: %v", err)
+	}
+}
+
+// TestBloqueTOMLDelReadmeConCRLF cubre el fallo del job de Windows, donde
+// README.md llega con \r\n y la búsqueda literal de \n no encontraba el bloque.
+func TestBloqueTOMLDelReadmeConCRLF(t *testing.T) {
+	data := []byte("texto\r\n```toml\r\nmode = \"completo\"\r\n```\r\n")
+	block, ok := bloqueTOMLDelReadme(data)
+	if !ok {
+		t.Fatal("no se encontró el bloque toml con CRLF")
+	}
+	if block != "mode = \"completo\"\n" {
+		t.Errorf("bloque = %q", block)
 	}
 }
 

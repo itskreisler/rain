@@ -20,7 +20,47 @@ type Config struct {
 	Lint         Lint         `toml:"lint"`
 	Format       Format       `toml:"format"`
 	Assets       Assets       `toml:"assets"`
+	Resources    Resources    `toml:"resources"`
+	Sources      Sources      `toml:"sources"`
+	Variants     Variants     `toml:"variants"`
 	Native       Native       `toml:"native"`
+}
+
+// Variants contiene la configuración específica de debug y release. Está
+// fuera de [build] porque ahí "debug" ya es el booleano de depuración.
+type Variants struct {
+	Debug   Variant `toml:"debug"`
+	Release Variant `toml:"release"`
+}
+
+// Sources describe los directorios declarados en sourceSets de Gradle. Todas
+// las rutas son relativas al módulo (app/ por defecto). Vacío conserva el
+// layout Gradle/android2apk detectado automáticamente.
+type Sources struct {
+	Manifest   string   `toml:"manifest"`
+	JavaDirs   []string `toml:"java_dirs"`
+	KotlinDirs []string `toml:"kotlin_dirs"`
+	ResDirs    []string `toml:"res_dirs"`
+	AssetsDirs []string `toml:"assets_dirs"`
+}
+
+// Resources contiene reglas de copia previas a la compilación de recursos,
+// equivalentes a las tareas Copy que Gradle conecta a preBuild.
+type Resources struct {
+	Copy []AssetCopy `toml:"copy"`
+}
+
+// Variant agrupa la configuración que Gradle declara dentro de buildTypes.
+type Variant struct {
+	ApplicationIDSuffix string     `toml:"application_id_suffix"`
+	ResValues           []ResValue `toml:"res_values"`
+}
+
+// ResValue es el equivalente a resValue("tipo", "nombre", "valor").
+type ResValue struct {
+	Type  string `toml:"type"`
+	Name  string `toml:"name"`
+	Value string `toml:"value"`
 }
 
 // Native describe un paso de compilación nativa previo al empaquetado. Rain
@@ -166,6 +206,9 @@ type Build struct {
 	// ReleaseDependencies son las que solo van en la variante release
 	// (en Gradle, releaseImplementation).
 	ReleaseDependencies []string `toml:"release_dependencies"`
+	// ExcludeSources son globs relativos a la raíz del proyecto que no deben
+	// compilarse (tests, herramientas de host, etc.).
+	ExcludeSources []string `toml:"exclude_sources"`
 }
 
 type Module struct {
