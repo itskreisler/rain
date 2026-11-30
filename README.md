@@ -207,8 +207,11 @@ analyzes source text.
 
 ### `rain.toml`
 
+Every available option is shown below. Only `mode`, `dependencies` and the
+tables you actually need are required; all other keys can be omitted.
+
 ```toml
-mode = "completo"
+mode = "completo"  # "simple" (Java) or "completo" (Kotlin/Compose)
 
 dependencies = [
     "androidx.core:core:1.12.0",
@@ -219,17 +222,29 @@ dependencies = [
 
 [project]
 name = "MyApp"
-package = "com.example.myapp"
+package = "com.example.myapp"  # namespace of the generated code
 version = "1.0"
 
 [build]
-debug = true
-# Optional: extra <abi>/*.so directory (auto-detected as build/jni if present).
+debug = true            # accepted for compatibility; use --release for releases
+min_sdk = 21            # default: 21
+target_sdk = 36         # default: 36
+version_code = 1
+version_name = "1.0"    # defaults to project.version, then "1.0"
+application_id = "com.example.myapp"  # defaults to project.package
+java_target = 17        # bytecode level; 0 = auto
+flavor = "github"       # product flavor to compile
 native_libs_dir = "build/jni"
-# Assets under app/assets/ that must not be packaged.
 exclude_assets = ["node"]
-# Set true to build the variant without native libraries.
 no_native_libs = false
+proguard_files = ["app/proguard-extra.pro"]  # paths relative to the project root
+debug_dependencies = ["com.squareup.leakcanary:leakcanary-android:2.14"]
+release_dependencies = []
+exclude_sources = ["app/test/**", "app/tools/**"]  # paths/globs relative to the project root
+
+[kapt]                  # annotation processors (kapt/Dagger/Room)
+processors = ["com.google.dagger:hilt-compiler:2.60.1"]
+options = ["dagger.gradle.incremental=true"]
 
 # Copy files into assets before compiling (paths relative to rain.toml).
 [[assets.copy]]
@@ -238,6 +253,41 @@ to = "app/assets/node"
 include = ["**/*.ts", "**/*.js", "package.json"]
 exclude = ["**/*.d.ts", "**/*.map"]
 replace = true  # discard old files in the destination directory
+
+# Copy files into resource directories before aapt2 runs. Equivalent to the
+# Gradle Copy tasks connected to preBuild. Paths are relative to rain.toml and
+# `to` must be inside one of [sources].res_dirs (or the detected res/).
+[[resources.copy]]
+from = "layouts"
+to = "app/build/generated-resources/xml"
+include = ["*.xml"]
+exclude = ["README.md"]
+
+# Gradle sourceSets. Paths are relative to the module (app/ by default). Leave
+# these empty to use Rain's automatic Gradle / flat-layout detection.
+[sources]
+manifest = "AndroidManifest.xml"
+java_dirs = ["srcs/java", "vendor/cdict/java"]
+kotlin_dirs = ["srcs/kotlin"]
+res_dirs = ["res", "build/generated-resources"]
+assets_dirs = ["assets"]
+
+# Values generated per build type, like Gradle's resValue(...).
+[variants.debug]
+application_id_suffix = ".debug"
+
+[[variants.debug.res_values]]
+type = "string"
+name = "app_name"
+value = "MyApp (debug)"
+
+[variants.release]
+application_id_suffix = ""
+
+[[variants.release.res_values]]
+type = "string"
+name = "app_name"
+value = "MyApp"
 
 # Optional: build native .so before compiling (script runs from rain.toml dir).
 [native]
@@ -257,11 +307,41 @@ path = "app"
 
 [repositories]
 extra = ["https://my-nexus.local/repository/maven"]  # Optional custom repos
+
+[lint]
+tools = ["ktlint", "detekt"]
+fail_on = "warning"     # "never", "warning" or "error"
+type_resolution = false # pass the classpath to detekt
+pmd_ruleset = "config/pmd.xml"
+pmd_baseline = "config/pmd-baseline.txt"
+
+[format]
+java_style = "aosp"     # "aosp" (4 spaces) or "google" (2 spaces)
+java_line_length = 120
+java_skip_imports = true
+java_files = ["app/src/**/*.java"]
+java_exclude = ["app/build/**"]
 ```
 
 Unknown keys fail parsing. Root keys (`mode`, `dependencies`, `modules`) must
 appear before any table. Without `rain.toml`, `app.properties` is used as a
 fallback and the flat android2apk layout is auto-detected.
+
+`exclude_sources` keeps test sources and host-only tools out of `javac` when a
+flat module layout would otherwise compile everything under the module root.
+Globs accept `*` (one path segment), `?` and `**` (any depth). The same glob
+syntax works in `include`/`exclude` for `[[assets.copy]]` and
+`[[resources.copy]]`.
+
+`[sources]` and `[[resources.copy]]` are written automatically by `rain gradle`
+for modules that declare `sourceSets` and Copy tasks; `application_id_suffix`
+and `res_values` are imported from `buildTypes`. An empty `[sources]` block is
+equivalent to the previous behavior.
+
+`debug_dependencies` and `release_dependencies` follow Gradle's
+`debugImplementation`/`releaseImplementation`: debug-only dependencies are
+dropped from release builds. `proguard_files` adds R8 rules to the ones Rain
+finds automatically (for example `app/proguard-rules.pro`).
 
 A `local:<artifact>:<version>` dependency is read from
 `native/<artifact>-<version>.aar` (or `.jar`) and copied into Rain's dependency
@@ -272,6 +352,19 @@ For Gradle projects with `productFlavors`, set `flavor = "github"` under
 addition to `src/main` (flavor resources override main resources of the same
 name). `rain gradle` writes the first declared flavor automatically. Only the
 selected variant is compiled.
+
+`rain gradle` also detects single-module projects with the build file at the
+repository root (including `include(":")`), so no fake `app/` module is needed.
+It imports `sourceSets`, `resValue`, `applicationIdSuffix` and the `Copy` tasks
+connected to `preBuild` into the sections described above. Plugin ids and Maven
+coordinates declared through `gradle/libs.versions.toml` aliases (for example
+`alias(libs.plugins.androidApplication)` or `implementation(libs.androidx.core.ktx)`)
+are resolved from that catalog. Versions computed with
+`Regex(...).find(file(...).readText())` are read from the referenced file too.
+Both Kotlin DSL and Groovy DSL are accepted; SDK levels and `ext` values defined
+in the root build or in convention plugins are imported as fallbacks. Other
+content that depends on Gradle variables cannot be evaluated without running
+Gradle; those entries are skipped with a warning.
 
 Native libraries under `app/src/main/jniLibs/<abi>/*.so` (or `jniLibs/<abi>/`
 in a flat project) are packaged into `lib/<abi>/` automatically and take

@@ -45,7 +45,7 @@ type dependencySets struct {
 // Devuelve las dependencias de compilación y runtime separadas por variante,
 // los annotation processors de kapt y las dependencias que apuntan a otro
 // módulo del proyecto.
-func parseDependencies(body string) dependencySets {
+func parseDependencies(body string, catalog *versionCatalog) dependencySets {
 	var sets dependencySets
 
 	// Primero los val locales del propio bloque: las dependencias sin versión
@@ -56,7 +56,7 @@ func parseDependencies(body string) dependencySets {
 		if m == nil {
 			continue
 		}
-		if dep, ok := parseDependencyValue(m[2]); ok {
+		if dep, ok := parseDependencyValue(m[2], catalog); ok {
 			vals[m[1]] = dep
 		}
 	}
@@ -76,7 +76,7 @@ func parseDependencies(body string) dependencySets {
 		}
 		argument := strings.TrimSpace(m[3])
 
-		dep, ok := parseDependencyValue(argument)
+		dep, ok := parseDependencyValue(argument, catalog)
 		if !ok {
 			// Puede ser una referencia a un val local.
 			if v, found := vals[argument]; found {
@@ -111,18 +111,22 @@ func parseDependencies(body string) dependencySets {
 //
 // Acepta una coordenada ("g:a:v"), un platform(...) (un BOM), un project(...)
 // (otro módulo del proyecto) o un val local ya resuelto.
-func parseDependencyValue(value string) (Dependency, bool) {
+func parseDependencyValue(value string, catalog *versionCatalog) (Dependency, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return Dependency{}, false
 	}
 
-	// platform("g:a:v") → BOM.
+	// platform("g:a:v") o platform(libs.foo.bom) → BOM.
 	if strings.HasPrefix(value, "platform(") {
 		inner := strings.TrimSuffix(strings.TrimPrefix(value, "platform("), ")")
 		coord := firstQuoted(inner)
 		if coord == "" {
-			return Dependency{}, false
+			dep, ok := parseDependencyValue(inner, catalog)
+			if !ok {
+				return Dependency{}, false
+			}
+			coord = dep.Coordinate
 		}
 		return Dependency{Coordinate: coord, Platform: true}, true
 	}
@@ -146,8 +150,14 @@ func parseDependencyValue(value string) (Dependency, bool) {
 		return Dependency{Coordinate: coord}, true
 	}
 
-	// Un identificador: un val local que no se ha podido resolver, o un
-	// catálogo de versiones de Gradle (libs.foo).
+	// Un alias del catálogo de versiones (libs.androidx.core.ktx).
+	if catalog != nil && strings.HasPrefix(value, "libs.") {
+		if coord, ok := catalog.library(value); ok {
+			return Dependency{Coordinate: coord}, true
+		}
+	}
+
+	// Un identificador: un val local que no se ha podido resolver.
 	return Dependency{}, false
 }
 

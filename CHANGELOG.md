@@ -12,6 +12,33 @@ Las versiones se calculan automáticamente a partir de los mensajes de commit
 
 ### Añadido
 
+- **CI puede saltar un ejemplo concreto.** Los tokens
+  `[skip example:<nombre>]`, `[skip example:<nombre>-debug]` y
+  `[skip example:<nombre>-release]` permiten omitir solo el catálogo de iconos
+  u otro ejemplo, sin desactivar todas las compilaciones. Los tokens de job
+  también se leen del título del PR.
+- **`rain gradle` resuelve alias de `libs.versions.toml`.** Los plugins y las
+  dependencias declarados con `alias(libs.plugins...)` o `implementation(libs...)`
+  ya se importan con su id o coordenada real, sin ejecutar Gradle.
+- **`rain gradle` importa versiones leídas de un fichero.** Comprende el patrón
+  `Regex(...).find(file("...").readText()).groupValues[n]`, usado por Buddy para
+  tomar `versionName` y `versionCode` de `BuildInfo.java`.
+- **`rain gradle` entiende Groovy DSL y Convenciones.** Acepta `include ":app"`
+  y `id "com.android.application"`, y toma los niveles de API y los valores `ext`
+  del build raíz o de los plugins de convención cuando el módulo no los define.
+- **`rain gradle` importa `sourceSets` y tareas `Copy`.** Los directorios de
+  Java/Kotlin, recursos y assets declarados en `android.sourceSets.main` pasan
+  a `[sources]`, y las tareas `Copy` conectadas a `preBuild` a
+  `[[resources.copy]]`. Las rutas se resuelven desde la raíz del proyecto y las
+  copias se hacen en `build/gen-res`, sin modificar los ficheros del proyecto.
+- **`rain gradle` importa variantes de Gradle.** Los `resValue` de
+  `defaultConfig` y de cada `buildType` se escriben en
+  `[variants.debug]`/`[variants.release]` (`res_values`), junto con
+  `application_id_suffix`. Rain genera el XML de valores y aplica el sufijo al
+  `applicationId` del manifiesto y de `BuildConfig`.
+- **`exclude_sources` en `[build]`.** Globs relativos a la raíz del proyecto
+  para dejar fuera de `javac` los tests y las herramientas de host. `rain gradle`
+  los rellena automáticamente con los directorios de test que existen.
 - **Plantilla `completo` con demo de confeti.** Incluye ConfettiKit y un botón
   que lanza confeti.
 - **Binarios de Windows en los releases.** Junto a Linux amd64/arm64 se publican
@@ -204,6 +231,15 @@ Las versiones se calculan automáticamente a partir de los mensajes de commit
 
 ### Corregido
 
+- **`rain gradle` detecta módulos en la raíz.** Antes asumía `app/` si no había
+  `include(...)` y traducía `include(":")` a una ruta vacía, así que los
+  proyectos de un solo módulo en la raíz no se podían importar sin editar
+  `settings.gradle.kts`. Ahora se prueba la raíz antes que `app/` y se conserva
+  la ruta `.` del módulo raíz. También se lee `compileSdkVersion =
+  "android-36"` y `targetSdk { version = release(36) }`. Las reglas de
+  ProGuard de un módulo raíz ya se importan como `proguard-rules.pro` en lugar
+  de `Unexpected-Keyboard/proguard-rules.pro`, que hacía fallar R8 al no
+  encontrar el fichero.
 - **`rain gradle` traducía `JavaVersion.VERSION_1_8` como `java_target = 1`.**
   El prefijo `1_` no es el nivel de bytecode, así que el `rain.toml` generado
   fallaba al compilar; ahora se importa como `8`. Lo mismo aplica a

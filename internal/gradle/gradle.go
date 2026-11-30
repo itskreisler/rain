@@ -75,6 +75,52 @@ type Module struct {
 	// Flavors son los nombres declarados en productFlavors, en orden. El
 	// importador elige el primero como variante por defecto.
 	Flavors []string
+	// Sources son los directorios declarados en android.sourceSets.main.
+	Sources SourceSets
+	// ResValues son los resValue(...) de defaultConfig, que se aplican a
+	// todas las variantes.
+	ResValues []ResValue
+	// BuildTypes recoge lo relevante de cada buildTypes { ... }.
+	BuildTypes []BuildType
+	// CopyTasks son las tareas Copy conectadas a preBuild que copian dentro
+	// de un directorio de recursos declarado en sourceSets.
+	CopyTasks []CopyTask
+	// Warnings recoge lo que no se ha podido traducir de este módulo.
+	Warnings []string
+}
+
+// SourceSets es el equivalente a android.sourceSets.main.
+// Las rutas son relativas al directorio del módulo.
+type SourceSets struct {
+	Manifest   string
+	JavaDirs   []string
+	KotlinDirs []string
+	ResDirs    []string
+	AssetsDirs []string
+}
+
+// ResValue es un resValue("tipo", "nombre", "valor") de Gradle.
+type ResValue struct {
+	Type  string
+	Name  string
+	Value string
+}
+
+// BuildType es la configuración de un buildType que rain puede importar.
+type BuildType struct {
+	Name                string
+	ApplicationIDSuffix string
+	ResValues           []ResValue
+}
+
+// CopyTask es una tarea Copy de Gradle que copia ficheros en un directorio de
+// recursos. Las rutas son relativas al directorio del módulo.
+type CopyTask struct {
+	Name    string
+	From    string
+	To      string
+	Include []string
+	Exclude []string
 }
 
 // Dependency es una dependencia declarada en el bloque dependencies.
@@ -93,8 +139,16 @@ type Dependency struct {
 // reInclude busca include(":app", ":lib") en settings.gradle.kts.
 var reInclude = regexp.MustCompile(`include\s*\(([^)]*)\)`)
 
-// rePluginID busca id("com.android.application") en el bloque plugins.
-var rePluginID = regexp.MustCompile(`id\s*\(\s*"([^"]+)"\s*\)`)
+// rePluginID busca id("com.android.application") en Kotlin DSL y
+// id "com.android.application" en Groovy DSL.
+var (
+	rePluginID       = regexp.MustCompile(`id\s*\(\s*"([^"]+)"\s*\)`)
+	rePluginIDGroovy = regexp.MustCompile(`(?m)^\s*id\s+"([^"]+)"`)
+)
+
+// rePluginAlias busca alias(libs.plugins.android.application) en el bloque
+// plugins: los proyectos que usan gradle/libs.versions.toml no escriben el id.
+var rePluginAlias = regexp.MustCompile(`alias\s*\(\s*(libs\.plugins\.[A-Za-z0-9_.]+)\s*\)`)
 
 // Detect analiza el proyecto Gradle que hay en dir.
 func Detect(dir string) (*Project, error) {
@@ -112,43 +166,103 @@ func Detect(dir string) (*Project, error) {
 		return nil, err
 	}
 	root := filepath.Dir(settingsPath)
+	settingsSrc := string(settings)
+	catalog := loadVersionCatalog(root)
+	conventions := loadConventionPlugins(root, settingsSrc)
+	defaults := loadGradleDefaults(root, catalog)
 
+	projectName := stringValue(settingsSrc, "rootProject.name")
+	if projectName == "" {
+		projectName = filepath.Base(root)
+	}
 	proj := &Project{
 		RootDir: root,
-		Name:    stringValue(string(settings), "rootProject.name"),
+		Name:    projectName,
 	}
 
-	// Los módulos declarados con include(...).
-	for _, m := range reInclude.FindAllStringSubmatch(string(settings), -1) {
+	// Los módulos declarados con include(...). include(":") declara el módulo
+	// raíz, cuya ruta es "." y no el nombre del directorio.
+	seen := map[string]bool{}
+	addModule := func(name, path string) {
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		proj.Modules = append(proj.Modules, Module{Name: name, Path: path})
+	}
+	for _, m := range reInclude.FindAllStringSubmatch(settingsSrc, -1) {
 		for _, name := range splitStrings(m[1]) {
 			name = strings.TrimSpace(name)
 			if name == "" {
 				continue
 			}
-			proj.Modules = append(proj.Modules, Module{
-				Name: name,
-				Path: strings.TrimPrefix(name, ":"),
-			})
+			addModule(name, modulePath(name))
+		}
+	}
+	// settings.gradle (Groovy) también permite `include ":app", ":lib"` sin
+	// paréntesis, como en Shizuku-Next.
+	for _, line := range strings.Split(settingsSrc, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "include ") {
+			continue
+		}
+		names := strings.TrimSpace(strings.TrimPrefix(line, "include"))
+		if strings.HasPrefix(names, "(") {
+			continue
+		}
+		for _, name := range splitStrings(names) {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			addModule(name, modulePath(name))
 		}
 	}
 
-	// Si settings no declara ningún módulo, se prueba el módulo "app" por
-	// convención.
-	if len(proj.Modules) == 0 {
-		proj.Modules = append(proj.Modules, Module{Name: ":app", Path: "app"})
+	// Sin include(...), el proyecto puede ser de un solo módulo con el
+	// build.gradle.kts en la raíz o seguir la convención de app/. Se prueban
+	// los dos: gana el que aplique com.android.application, y la raíz tiene
+	// prioridad si ambos lo aplican.
+	guessed := len(proj.Modules) == 0
+	if guessed {
+		addModule(":", ".")
+		addModule(":app", "app")
 	}
 
+	bestAppScore := -1
 	for i := range proj.Modules {
-		mod, err := ParseModule(filepath.Join(root, proj.Modules[i].Path))
+		mod, err := ParseModule(filepath.Join(root, proj.Modules[i].Path), proj.Modules[i].Path, catalog, conventions, defaults)
 		if err != nil {
-			proj.Warnings = append(proj.Warnings,
-				fmt.Sprintf("no se pudo leer el módulo %s: %v", proj.Modules[i].Name, err))
+			if !guessed {
+				proj.Warnings = append(proj.Warnings,
+					fmt.Sprintf("no se pudo leer el módulo %s: %v", proj.Modules[i].Name, err))
+			}
 			continue
+		}
+		// ParseModule no conoce el nombre Gradle ni la ruta elegida en
+		// settings: los conserva tal como se declararon allí.
+		mod.Name = proj.Modules[i].Name
+		mod.Path = proj.Modules[i].Path
+		for _, w := range mod.Warnings {
+			proj.Warnings = append(proj.Warnings, fmt.Sprintf("%s: %s", mod.Name, w))
 		}
 		proj.Modules[i] = *mod
 		if mod.hasPlugin("com.android.application") {
-			app := proj.Modules[i]
-			proj.App = &app
+			// Algunos proyectos tienen varios módulos con el plugin de
+			// aplicación (Shizuku, por ejemplo, incluye shell y manager).
+			// El que declara applicationId literal es la app principal.
+			score := 0
+			if mod.ApplicationID != "" {
+				score += 2
+			}
+			if mod.Namespace != "" {
+				score++
+			}
+			if score > bestAppScore {
+				bestAppScore = score
+				app := proj.Modules[i]
+				proj.App = &app
+			}
 		}
 	}
 
@@ -256,42 +370,82 @@ func buildBlocks(src string) moduleBlocks {
 	return b
 }
 
-// ParseModule lee el build.gradle.kts de un módulo.
-func ParseModule(dir string) (*Module, error) {
-	var path string
+// ParseModule lee el build.gradle.kts o build.gradle de un módulo.
+// moduleDirPath es la ruta del módulo relativa a la raíz del proyecto ("." para
+// el módulo raíz), que es la que deben usar las rutas guardadas en el rain.toml.
+// El catálogo resuelve alias, las convenciones indican qué plugins aplica un
+// plugin propio y defaults aporta los valores del build raíz.
+func ParseModule(dir, moduleDirPath string, catalog *versionCatalog, conventions conventionPlugins, defaults *gradleDefaults) (*Module, error) {
+	var buildFile string
 	for _, name := range []string{"build.gradle.kts", "build.gradle"} {
 		candidate := filepath.Join(dir, name)
 		if _, err := os.Stat(candidate); err == nil {
-			path = candidate
+			buildFile = candidate
 			break
 		}
 	}
-	if path == "" {
+	if buildFile == "" {
 		return nil, fmt.Errorf("no se encontró build.gradle.kts en %s", dir)
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(buildFile)
 	if err != nil {
 		return nil, err
 	}
 	src := string(data)
 	blocks := buildBlocks(src)
+	resolver := newValueResolver(dir, src, catalog)
+	resolver.setDefaults(defaults)
+	usesConvention := false
 
 	mod := &Module{
 		Name: ":" + filepath.Base(dir),
-		Path: filepath.Base(dir),
+		Path: moduleDirPath,
 	}
 
 	if blocks.hasPlugins {
+		seenPlugins := map[string]bool{}
+		addPlugin := func(id string) {
+			if id == "" || seenPlugins[id] {
+				return
+			}
+			seenPlugins[id] = true
+			mod.Plugins = append(mod.Plugins, id)
+		}
+		addPluginWithConventions := func(id string) {
+			addPlugin(id)
+			if underlying, ok := conventions.Applies[id]; ok {
+				usesConvention = true
+				for _, plugin := range underlying {
+					addPlugin(plugin)
+				}
+			}
+		}
 		for _, m := range rePluginID.FindAllStringSubmatch(blocks.plugins, -1) {
-			mod.Plugins = append(mod.Plugins, m[1])
+			addPluginWithConventions(m[1])
+		}
+		for _, m := range rePluginIDGroovy.FindAllStringSubmatch(blocks.plugins, -1) {
+			addPluginWithConventions(m[1])
+		}
+		if catalog != nil {
+			for _, m := range rePluginAlias.FindAllStringSubmatch(blocks.plugins, -1) {
+				if id, ok := catalog.plugin(m[1]); ok {
+					addPluginWithConventions(id)
+				}
+			}
 		}
 	}
 
 	android := blocks.android
 	if android != "" {
 		mod.Namespace = stringValue(android, "namespace")
-		mod.CompileSdk = intValue(android, "compileSdk")
+		mod.CompileSdk = compileSdkValue(android)
+		if target, ok := findBlock(android, "targetSdk"); ok {
+			// AGP 8 permite targetSdk { version = release(36) }.
+			if m := cachedRegex(`version\s*=\s*(?:release\s*\(\s*)?(\d+)`).FindStringSubmatch(target); m != nil {
+				mod.TargetSdk = atoiSafe(m[1])
+			}
+		}
 		if flavors, ok := findBlock(android, "productFlavors"); ok {
 			mod.HasFlavors = true
 			for _, m := range reFlavorCreate.FindAllStringSubmatch(flavors, -1) {
@@ -301,9 +455,15 @@ func ParseModule(dir string) (*Module, error) {
 		if blocks.hasDefaultConfig {
 			mod.ApplicationID = stringValue(blocks.defaultConfig, "applicationId")
 			mod.MinSdk = intValue(blocks.defaultConfig, "minSdk")
-			mod.TargetSdk = intValue(blocks.defaultConfig, "targetSdk")
-			mod.VersionCode = intValue(blocks.defaultConfig, "versionCode")
-			mod.VersionName = stringValue(blocks.defaultConfig, "versionName")
+			// defaultConfig puede traer el targetSdk clásico; el bloque
+			// android.targetSdk de AGP 8 detectado arriba tiene prioridad.
+			if target := intValue(blocks.defaultConfig, "targetSdk"); target > 0 {
+				mod.TargetSdk = target
+			}
+			// Buddy y otros proyectos leen la versión de un fichero con
+			// Regex(...).find(...).groupValues[n] en lugar de literal.
+			mod.VersionCode = resolvedIntValue(blocks.defaultConfig, "versionCode", resolver)
+			mod.VersionName = resolvedStringValue(blocks.defaultConfig, "versionName", resolver)
 		}
 		if blocks.hasCompileOptions {
 			mod.JavaTarget = javaVersion(blocks.compileOptions)
@@ -315,9 +475,37 @@ func ParseModule(dir string) (*Module, error) {
 		}
 	}
 
+	// Los included build de convenciones y el build raíz pueden fijar los
+	// niveles de API para todos los módulos; se usan solo cuando el módulo no
+	// los define, para no sobrescribir una configuración explícita.
+	if usesConvention && conventions.Sources != "" {
+		conventionDefaults := sdkDefaultsFromSource(conventions.Sources, catalog)
+		mod.CompileSdk = firstNonZero(mod.CompileSdk, conventionDefaults.CompileSdk)
+		mod.MinSdk = firstNonZero(mod.MinSdk, conventionDefaults.MinSdk)
+		mod.TargetSdk = firstNonZero(mod.TargetSdk, conventionDefaults.TargetSdk)
+	}
+	if defaults != nil {
+		mod.CompileSdk = firstNonZero(mod.CompileSdk, defaults.CompileSdk)
+		mod.MinSdk = firstNonZero(mod.MinSdk, defaults.MinSdk)
+		mod.TargetSdk = firstNonZero(mod.TargetSdk, defaults.TargetSdk)
+		mod.JavaTarget = firstNonZero(mod.JavaTarget, defaults.JavaTarget)
+	}
+
+	// Recursos y fuentes declarados a mano. Rain no ejecuta Gradle, así que
+	// tienen que viajar al rain.toml para que el build use los mismos
+	// directorios que usaba Gradle.
+	if android != "" {
+		var warnings []string
+		mod.Sources, warnings = parseSourceSets(android)
+		mod.Warnings = append(mod.Warnings, warnings...)
+		mod.ResValues = parseResValues(blocks.defaultConfig)
+		mod.BuildTypes = parseBuildTypes(android)
+		mod.CopyTasks = parseCopyTasks(src)
+	}
+
 	// El bloque dependencies.
 	if blocks.hasDependencies {
-		sets := parseDependencies(blocks.dependencies)
+		sets := parseDependencies(blocks.dependencies, catalog)
 		mod.Dependencies = sets.Common
 		mod.DebugDependencies = sets.Debug
 		mod.ReleaseDependencies = sets.Release
@@ -352,6 +540,16 @@ func (m *Module) hasPlugin(id string) bool {
 		}
 	}
 	return false
+}
+
+// modulePath convierte el nombre Gradle de un módulo en una ruta relativa a la
+// raíz. El módulo raíz se escribe ":" en Gradle y se traduce a ".".
+func modulePath(name string) string {
+	p := strings.Trim(name, ":")
+	if p == "" {
+		return "."
+	}
+	return filepath.FromSlash(strings.ReplaceAll(p, ":", "/"))
 }
 
 // splitStrings divide una lista de cadenas entre comas.

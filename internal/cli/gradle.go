@@ -24,13 +24,20 @@ func newGradleCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "gradle [dir]",
 		Short: "Importa un proyecto Gradle y genera su rain.toml",
-		Long: "Lee la configuración de un proyecto Gradle (Kotlin DSL) y escribe un\n" +
-			"rain.toml equivalente, para poder compilarlo con \"rain build\" sin Gradle.\n\n" +
+		Long: "Lee la configuración de un proyecto Gradle (Kotlin DSL o Groovy DSL) y\n" +
+			"escribe un rain.toml equivalente, para poder compilarlo con \"rain build\"\n" +
+			"sin Gradle.\n\n" +
 			"Se importan el namespace, los niveles de API, las versiones, las\n" +
-			"dependencias (resolviendo los BOM) y los annotation processors de kapt.\n" +
-			"Si hay productFlavors, se elige la primera variante como [build] flavor.\n\n" +
-			"El rain.toml se escribe en la raíz del proyecto Gradle, que es donde\n" +
-			"está el módulo de la app.",
+			"dependencias (resolviendo los BOM y los alias de libs.versions.toml) y\n" +
+			"los annotation processors de kapt. Las versiones calculadas con\n" +
+			"Regex(...).find(file(...).readText()) también se importan. Se reconocen\n" +
+			"los valores comunes del build raíz y los plugins de convención de los\n" +
+			"included build.\n" +
+			"También se importan sourceSets, resValue, applicationIdSuffix y las\n" +
+			"tareas Copy conectadas a preBuild. Detecta módulos en la raíz del\n" +
+			"proyecto, incluido include(\":\"). Si hay productFlavors, se elige la\n" +
+			"primera variante como [build] flavor.\n\n" +
+			"El rain.toml se escribe en la raíz del proyecto Gradle.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := "."
@@ -118,15 +125,23 @@ func gradleConfig(proj *gradle.Project) (config.Config, error) {
 			Version: app.VersionName,
 		},
 		Build: config.Build{
-			Debug:         true,
-			MinSdk:        app.MinSdk,
-			TargetSdk:     app.TargetSdk,
-			VersionCode:   app.VersionCode,
-			VersionName:   app.VersionName,
-			ApplicationID: app.ApplicationID,
-			JavaTarget:    app.JavaTarget,
-			Flavor:        flavor,
-			ProguardFiles: app.ProguardFiles,
+			Debug:          true,
+			MinSdk:         app.MinSdk,
+			TargetSdk:      app.TargetSdk,
+			VersionCode:    app.VersionCode,
+			VersionName:    app.VersionName,
+			ApplicationID:  app.ApplicationID,
+			JavaTarget:     app.JavaTarget,
+			Flavor:         flavor,
+			ProguardFiles:  app.ProguardFiles,
+			ExcludeSources: gradleExcludedTestDirs(proj.RootDir, app.Path),
+		},
+		Sources: config.Sources{
+			Manifest:   app.Sources.Manifest,
+			JavaDirs:   app.Sources.JavaDirs,
+			KotlinDirs: app.Sources.KotlinDirs,
+			ResDirs:    app.Sources.ResDirs,
+			AssetsDirs: app.Sources.AssetsDirs,
 		},
 		Modules: []config.Module{{Name: "app", Path: app.Path}},
 	}
@@ -176,6 +191,9 @@ func gradleConfig(proj *gradle.Project) (config.Config, error) {
 		cfg.Kapt.Processors = append(cfg.Kapt.Processors, k.Coordinate)
 	}
 
+	cfg.Resources = gradleResourceCopies(app.Path, app.CopyTasks)
+	cfg.Variants.Debug, cfg.Variants.Release = gradleVariants(app.ResValues, app.BuildTypes)
+
 	// Los módulos que la app declara como dependencia de proyecto no se
 	// pueden importar: rain no construye librerías Android.
 	for _, local := range app.LocalProjects {
@@ -184,6 +202,102 @@ func gradleConfig(proj *gradle.Project) (config.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// gradleProjectPath devuelve una ruta del módulo relativa a la raíz del
+// proyecto, que es como las guardan las reglas de assets y recursos de rain.
+func gradleProjectPath(modulePath, path string) string {
+	devlog("gradleProjectPath", fmt.Sprintf("modulePath=%s, path=%s", modulePath, path), "Resuelve una ruta Gradle relativa al módulo como ruta relativa al proyecto")
+	if path == "" {
+		return modulePath
+	}
+	if modulePath == "" || modulePath == "." {
+		return filepath.ToSlash(filepath.Clean(path))
+	}
+	return filepath.ToSlash(filepath.Clean(filepath.Join(modulePath, path)))
+}
+
+// gradleExcludedTestDirs marca los directorios de test que existen de verdad.
+// En el layout plano rain recorre todo el módulo al buscar fuentes, y los
+// tests de JUnit acabarían en javac si no se excluyen.
+func gradleExcludedTestDirs(root, modulePath string) []string {
+	devlog("gradleExcludedTestDirs", fmt.Sprintf("root=%s, modulePath=%s", root, modulePath), "Detecta directorios de test para excluirlos de la compilación")
+	var out []string
+	for _, dir := range []string{"test", "androidTest", "src/test", "src/androidTest"} {
+		if info, err := os.Stat(filepath.Join(root, modulePath, dir)); err == nil && info.IsDir() {
+			out = append(out, gradleProjectPath(modulePath, dir)+"/**")
+		}
+	}
+	return out
+}
+
+// gradleResourceCopies traduce las tareas Copy de Gradle a reglas de
+// [[resources.copy]], con las rutas relativas a la raíz del proyecto.
+func gradleResourceCopies(modulePath string, tasks []gradle.CopyTask) config.Resources {
+	devlog("gradleResourceCopies", fmt.Sprintf("modulePath=%s, tasks=%v", modulePath, tasks), "Traduce las tareas Copy de Gradle a reglas de copia de recursos")
+	var cfg config.Resources
+	for _, task := range tasks {
+		cfg.Copy = append(cfg.Copy, config.AssetCopy{
+			From:    gradleProjectPath(modulePath, task.From),
+			To:      gradleProjectPath(modulePath, task.To),
+			Include: task.Include,
+			Exclude: task.Exclude,
+		})
+	}
+	return cfg
+}
+
+// gradleVariants convierte defaultConfig + buildTypes en las dos variantes de
+// rain. Los resValue de defaultConfig se aplican a ambas; los de cada
+// buildType sobrescriben el valor con el mismo nombre.
+func gradleVariants(defaults []gradle.ResValue, types []gradle.BuildType) (config.Variant, config.Variant) {
+	devlog("gradleVariants", fmt.Sprintf("defaults=%v, types=%v", defaults, types), "Traduce los buildTypes de Gradle a variantes de rain")
+	base := gradleResValues(defaults)
+	debug := config.Variant{ResValues: append([]config.ResValue(nil), base...)}
+	release := config.Variant{ResValues: append([]config.ResValue(nil), base...)}
+	for _, bt := range types {
+		variant := config.Variant{
+			ApplicationIDSuffix: bt.ApplicationIDSuffix,
+			ResValues:           mergeResValues(base, gradleResValues(bt.ResValues)),
+		}
+		switch bt.Name {
+		case "debug":
+			debug = variant
+		case "release":
+			release = variant
+		}
+	}
+	return debug, release
+}
+
+func gradleResValues(values []gradle.ResValue) []config.ResValue {
+	devlog("gradleResValues", fmt.Sprintf("values=%v", values), "Convierte los resValue de Gradle al formato de rain")
+	out := make([]config.ResValue, 0, len(values))
+	for _, value := range values {
+		out = append(out, config.ResValue{Type: value.Type, Name: value.Name, Value: value.Value})
+	}
+	return out
+}
+
+// mergeResValues aplica los valores de la variante sobre los comunes. Un
+// resValue repetido sustituye al anterior, igual que hace Gradle.
+func mergeResValues(base, override []config.ResValue) []config.ResValue {
+	devlog("mergeResValues", fmt.Sprintf("base=%v, override=%v", base, override), "Fusiona los resValues de defaultConfig y del buildType")
+	out := append([]config.ResValue(nil), base...)
+	for _, value := range override {
+		found := false
+		for i := range out {
+			if out[i].Type == value.Type && out[i].Name == value.Name {
+				out[i] = value
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 // managedVersions lee de los BOM declarados las versiones que gestionan.
