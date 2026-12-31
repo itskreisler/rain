@@ -2,6 +2,7 @@ package build
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -2026,7 +2027,17 @@ public final class BuildConfig {
 			r8Args = append(r8Args, "--pg-map-output", mappingPath)
 
 			r8Args = append(r8Args, classFiles...)
-			cmd := exec.Command("java", r8Args...)
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" {
+				argFile, err := writeD8ArgFile(r8Args)
+				if err != nil {
+					return fmt.Errorf("creando archivo de argumentos de R8: %w", err)
+				}
+				defer func() { _ = os.Remove(argFile) }()
+				cmd = exec.Command("java", "-Xmx"+memenv.HeapLimit("2g"), "@"+argFile)
+			} else {
+				cmd = exec.Command("java", r8Args...)
+			}
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
@@ -2392,6 +2403,24 @@ func compileKotlin(cfg Config, objDir string, kotlinFiles []string) error {
 
 	kotlincArgs = append(kotlincArgs, kotlinFiles...)
 
+	// Separamos opciones -J (van a la JVM, no al compilador) para que el
+	// argfile contenga solo argumentos de kotlinc/fuentes. Esto evita el
+	// límite de longitud de línea de comandos en Windows con 1000+ .kt.
+	jvmArgs := make([]string, 0, 2)
+	compilerArgs := make([]string, 0, len(kotlincArgs))
+	for _, arg := range kotlincArgs {
+		if strings.HasPrefix(arg, "-J") {
+			jvmArgs = append(jvmArgs, strings.TrimPrefix(arg, "-J"))
+			continue
+		}
+		compilerArgs = append(compilerArgs, arg)
+	}
+	argFile, err := writeKotlincArgFile(objDir, compilerArgs)
+	if err != nil {
+		return fmt.Errorf("creando argfile de kotlinc: %w", err)
+	}
+	defer func() { _ = os.Remove(argFile) }()
+
 	var kotlinStderr bytes.Buffer
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -2401,9 +2430,19 @@ func compileKotlin(cfg Config, objDir string, kotlinFiles []string) error {
 			return fmt.Errorf("no se encontró el compilador Kotlin (rain doctor --fix --profile complex)")
 		}
 		kotlinHome := filepath.Dir(filepath.Dir(preloaderJar))
-		cmd = exec.Command("java", kotlinJavaArgs(kotlincArgs, kotlinHome, preloaderJar, compilerJar)...)
+		javaArgs := append([]string{}, jvmArgs...)
+		javaArgs = append(javaArgs, "-Dkotlin.home="+kotlinHome,
+			"-cp", preloaderJar, "org.jetbrains.kotlin.preloading.Preloader",
+			"-cp", compilerJar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+			"@"+argFile)
+		cmd = exec.Command("java", javaArgs...)
 	} else {
-		cmd = exec.Command("kotlinc", kotlincArgs...)
+		kotlincCmdArgs := make([]string, 0, len(jvmArgs)+1)
+		for _, j := range jvmArgs {
+			kotlincCmdArgs = append(kotlincCmdArgs, "-J"+j)
+		}
+		kotlincCmdArgs = append(kotlincCmdArgs, "@"+argFile)
+		cmd = exec.Command("kotlinc", kotlincCmdArgs...)
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = &kotlinStderr
@@ -2886,6 +2925,37 @@ func kotlinJavaArgs(kotlincArgs []string, kotlinHome, preloaderJar, compilerJar 
 		"-cp", preloaderJar, "org.jetbrains.kotlin.preloading.Preloader",
 		"-cp", compilerJar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler")
 	return append(args, compilerArgs...)
+}
+
+// writeKotlincArgFile escribe los argumentos de kotlinc en un fichero de texto
+// para evitar el límite de longitud de línea de comandos en Windows.
+func writeKotlincArgFile(objDir string, args []string) (string, error) {
+	f, err := os.CreateTemp(objDir, "kotlinc-args-*.txt")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	w := bufio.NewWriter(f)
+	for _, arg := range args {
+		// kotlinc @argfile usa formato propio; escapamos backslash/quotes.
+		escaped := strings.ReplaceAll(arg, "\\", "\\\\")
+		escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+		if _, err := fmt.Fprintf(w, "\"%s\"\n", escaped); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return "", err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 // r8LibraryJars devuelve los jars que R8 debe tratar como librerías (--lib)
